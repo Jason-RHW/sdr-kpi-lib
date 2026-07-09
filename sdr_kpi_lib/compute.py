@@ -18,27 +18,56 @@ KPI definitions (unchanged from sdr-daily-report's original compute_kpis.py
   - active_chunks:    the raw per-chunk active/idle mask (for the clock chart)
 """
 from collections import defaultdict
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 CHUNK_SECONDS = 15 * 60
+PST = ZoneInfo("America/Los_Angeles")
 
 
 def _call_tags(call):
     return {t.get("name") for t in (call.get("tags") or [])}
 
 
+def _call_date_pst(call):
+    """The PST calendar date this call happened on, from started_at
+    (falling back to answered_at). Same PST-day convention used
+    everywhere else in this pipeline (fetch_calls.py's day boundaries,
+    the ingest service's clock-chart conversion) — so a departure date
+    compares against the same notion of "day" as everything else."""
+    ts = call.get("started_at") or call.get("answered_at")
+    if not ts:
+        return None
+    return datetime.fromtimestamp(ts, tz=PST).date()
+
+
 def normalize_sdr_name(call, aircall_user_map, terminated_sdrs):
     """Normalize Aircall's raw user name to the canonical SDR name.
     Anything not in aircall_user_map falls into 'Unassigned (...)' so it's
-    visible instead of silently mis-bucketed. Calls attributed to a
-    terminated SDR also get rerouted here — a safety net, not a fix; if
-    this is firing, the Aircall user's calls need reassigning upstream."""
+    visible instead of silently mis-bucketed.
+
+    terminated_sdrs: {canonical_name: departure_date}. A call only gets
+    rerouted to Unassigned if it happened ON OR AFTER that person's
+    departure date — a call from while they were still genuinely working
+    there resolves to their real name normally. This matters for
+    historical backfills: without the date check, a blanket name-ban
+    would hide real activity from before someone left, which is exactly
+    as wrong as letting calls after they left keep counting toward them.
+
+    A call with no determinable date (missing started_at/answered_at) is
+    treated as post-departure — the safer default when we can't tell.
+    """
     user = call.get("user") or {}
     raw_name = user.get("name")
     if not raw_name:
         return "Unassigned"
     canonical = aircall_user_map.get(raw_name, f"Unassigned ({raw_name})")
-    if canonical in terminated_sdrs:
-        return f"Unassigned (misattributed to departed SDR: {canonical})"
+
+    departure_date = terminated_sdrs.get(canonical)
+    if departure_date is not None:
+        call_date = _call_date_pst(call)
+        if call_date is None or call_date >= departure_date:
+            return f"Unassigned (misattributed to departed SDR: {canonical})"
     return canonical
 
 
@@ -78,9 +107,10 @@ def compute_sdr_kpis(calls, aircall_user_map, connected_tags, terminated_sdrs):
 
     aircall_user_map: {raw Aircall user name: canonical SDR name}
     connected_tags: set of Aircall tag names that count as "connected"
-    terminated_sdrs: set of canonical SDR names no longer active — calls
-        attributed to them get rerouted to an "Unassigned" bucket instead
-        of silently counting toward someone who's left.
+    terminated_sdrs: {canonical SDR name: departure_date}. Calls before
+        that date attribute normally; calls on/after it get rerouted to
+        an "Unassigned" bucket instead of silently counting toward
+        someone who's left. See normalize_sdr_name for the exact rule.
     """
     by_sdr = defaultdict(list)
     for call in calls:
@@ -128,11 +158,17 @@ def determine_active_roster(kpis_by_sdr, terminated_sdrs, extra_names=frozenset(
     (...)" catch-all buckets — those are a data-quality signal to look
     into, not a person. Deliberately not a static roster list, so someone
     who's left stops appearing once they have no activity, without anyone
-    needing to remember to update a file."""
+    needing to remember to update a file.
+
+    terminated_sdrs is accepted for signature stability but no longer
+    used to blanket-exclude a name here: normalize_sdr_name already
+    reroutes any post-departure call to an "Unassigned (...)" bucket
+    before this function ever sees it, using the actual call date. A real
+    name reaching this function means either they're genuinely active, or
+    the report date predates their departure — both legitimate to show.
+    Re-excluding by name here would incorrectly hide real historical
+    activity from before someone left."""
     all_names = set(kpis_by_sdr) | set(extra_names)
-    active = sorted(
-        n for n in all_names
-        if not n.startswith("Unassigned") and n not in terminated_sdrs
-    )
+    active = sorted(n for n in all_names if not n.startswith("Unassigned"))
     unassigned = [n for n in all_names if n.startswith("Unassigned")]
     return active, unassigned

@@ -40,4 +40,4 @@ __all__ = [
     "determine_active_roster",
 ]
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
